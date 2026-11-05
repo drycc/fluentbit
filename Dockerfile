@@ -17,7 +17,7 @@ FROM registry.drycc.cc/drycc/base:${CODENAME}
 
 ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \
-  FLUENT_BIT_VERSION=4.0.9 \
+  FLUENT_BIT_VERSION=5.1.5 \
   DRYCC_HOME_DIR=/opt/drycc
 
 RUN groupadd drycc --gid ${DRYCC_GID} \
