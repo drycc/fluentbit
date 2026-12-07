@@ -1,8 +1,9 @@
 ARG CODENAME
+ARG DEV_REGISTRY
 ARG BUILD_TAG
 ARG BUILD_DATE
 
-FROM registry.drycc.cc/drycc/go-dev AS build
+FROM ${DEV_REGISTRY}/drycc/go-dev AS build
 ADD . /workspace
 RUN export GO111MODULE=on \
   && cd /workspace \
@@ -13,7 +14,7 @@ RUN export GO111MODULE=on \
     -buildmode=c-shared -o /var/lib/fluent-bit/out_quickwit.so plugin/out_quickwit.go
 
 
-FROM registry.drycc.cc/drycc/base:${CODENAME}
+FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}
 
 ARG DRYCC_UID=1001 \
   DRYCC_GID=1001 \

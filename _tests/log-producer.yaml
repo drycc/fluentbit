@@ -1,0 +1,32 @@
+# Container-log probe for the fluentbit E2E suite.
+#
+# Fluent-bit tails the node's /var/log/containers/*.log, so a container that
+# writes JSON lines once per second creates a deterministic log stream. The
+# pod name (unique per run) is the correlation key; the fixed msg/seq fields
+# make the shipped record recognizable.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fluentbit-e2e-log
+  labels:
+    app: fluentbit-e2e-log
+    heritage: drycc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: fluentbit-e2e-log
+  template:
+    metadata:
+      labels:
+        app: fluentbit-e2e-log
+        heritage: drycc
+    spec:
+      containers:
+      - name: log
+        image: __PYTHON_DEV_IMAGE__
+        imagePullPolicy: IfNotPresent
+        args:
+        - sh
+        - -c
+        - 'i=0; while true; do printf "{\"msg\":\"fluentbit-e2e-probe\",\"seq\":%s}\n" "$i"; i=$((i+1)); sleep 1; done'

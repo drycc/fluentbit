@@ -1,0 +1,6 @@
+# E2E chart overrides. Everything except the flush cadence stays at the chart
+# defaults so the suite exercises the shipped configuration.
+#
+# The chart default is 10s; 1s keeps sink assertions fast without changing
+# the tail/filter/output contract.
+flush: 1

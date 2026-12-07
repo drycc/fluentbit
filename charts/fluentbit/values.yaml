@@ -77,6 +77,7 @@ config:
         Buffer_Size         65536
         Json_Date_Key       timestamp
         Json_Date_Format    rfc3399
+        Retry_Limit         no_limits
   ## https://docs.fluentbit.io/manual/pipeline/parsers
   parsers: |
     [PARSER]

@@ -1,2 +1,4 @@
 _dist
 vendor
+charts/*/charts/
+charts/*/Chart.lock

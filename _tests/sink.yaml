@@ -1,0 +1,117 @@
+# Recording Quickwit ingest sink for the fluentbit E2E suite.
+#
+# The chart's output Base_URL is namespace-local
+# http://drycc-quickwit-indexer:7280, so this fixture is applied into the
+# chart release namespace and takes that Service name. It records every
+# POST /api/v1/<index>/ingest request body to /data/requests.jsonl; assertions
+# read that file instead of fluent-bit logs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluentbit-e2e-sink
+  labels:
+    heritage: drycc
+data:
+  sink.py: |
+    import json
+    import os
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    DATA = "/data/requests.jsonl"
+    LOCK = threading.Lock()
+
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, code, body=b"{}"):
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/__healthz":
+                self._send(200, b'{"ok":true}')
+            else:
+                self._send(404)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            record = {"path": self.path, "body": raw.decode("utf-8", "replace")}
+            with LOCK:
+                with open(DATA, "a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(record, sort_keys=True) + "\n")
+            self._send(200, b"{}")
+
+
+    if __name__ == "__main__":
+        os.makedirs(os.path.dirname(DATA), exist_ok=True)
+        ThreadingHTTPServer(("0.0.0.0", 7280), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: drycc-quickwit-indexer
+  labels:
+    app: drycc-quickwit-indexer
+    heritage: drycc
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: drycc-quickwit-indexer
+  template:
+    metadata:
+      labels:
+        app: drycc-quickwit-indexer
+        heritage: drycc
+    spec:
+      containers:
+      - name: sink
+        image: __PYTHON_DEV_IMAGE__
+        imagePullPolicy: IfNotPresent
+        args:
+        - python3
+        - /srv/sink.py
+        ports:
+        - name: http
+          containerPort: 7280
+        readinessProbe:
+          httpGet:
+            path: /__healthz
+            port: 7280
+          initialDelaySeconds: 2
+          periodSeconds: 2
+        volumeMounts:
+        - name: script
+          mountPath: /srv
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: script
+        configMap:
+          name: fluentbit-e2e-sink
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: drycc-quickwit-indexer
+  labels:
+    app: drycc-quickwit-indexer
+    heritage: drycc
+spec:
+  selector:
+    app: drycc-quickwit-indexer
+  ports:
+  - name: http
+    port: 7280
+    targetPort: 7280

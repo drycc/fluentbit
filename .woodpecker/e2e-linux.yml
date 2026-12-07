@@ -1,0 +1,50 @@
+# Fluentbit E2E: a disposable kind cluster, the real built image, the real
+# Helm chart, and a recording in-cluster ingest sink. Requires a runner that
+# already provides podman, kind, kubectl, helm, python3, curl, and
+# nested-container support (kind nodes run inside the agent); the suite does
+# not provision runners. It uses the shared `type: e2e` agent, separate from
+# the `type: exec` agents that run test-linux and publication. The steps carry
+# no publish or registry credentials: the harness builds and loads images
+# locally and uses its documented public image defaults.
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - make test-chart
+  - PROFILE=core _tests/fluentbit-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
+
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended _tests/fluentbit-e2e.sh
+  environment:
+    CODENAME:
+      from_secret: codename
+    DEV_REGISTRY:
+      from_secret: dev_registry
+  when:
+    event:
+    - push
+    - tag
+    - cron
+
+# test-linux runs on push/tag/cron only. Woodpecker drops a workflow whose
+# required dependency was filtered out, so the style gate must be optional
+# for the core E2E to remain a pull-request gate.
+depends_on:
+- name: test-linux
+  optional: true

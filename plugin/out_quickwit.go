@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,6 +40,25 @@ var (
 	BufferPool        sync.Pool
 	IndexNameTemplate *template.Template
 )
+
+// newHTTPClient builds the shared client used by every flush. Keeping one
+// client alive lets idle connections be reused across flushes.
+func newHTTPClient(compress bool) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig:    &tls.Config{InsecureSkipVerify: false},
+			ForceAttemptHTTP2:  true,
+			MaxIdleConns:       100,
+			IdleConnTimeout:    90 * time.Second,
+			DisableCompression: !compress,
+		},
+		Timeout: 30 * time.Second,
+	}
+}
+
+// httpClient defaults to no compression; FLBPluginInit replaces it once the
+// Compress option has been parsed.
+var httpClient = newHTTPClient(false)
 
 //export FLBPluginRegister
 func FLBPluginRegister(ctx unsafe.Pointer) int {
@@ -73,6 +93,7 @@ func FLBPluginInit(ctx unsafe.Pointer) int {
 	}
 	JSONDateKey = output.FLBPluginConfigKey(ctx, "Json_Date_Key")
 	JSONDateFormat = output.FLBPluginConfigKey(ctx, "Json_Date_Format")
+	httpClient = newHTTPClient(Compress)
 	return output.FLB_OK
 }
 
@@ -103,7 +124,10 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, _ *C.char) int {
 			}
 		}
 	}
-	if err := sendResults(results); err != nil {
+	err := sendResults(results)
+	releaseResults(results)
+	if err != nil {
+		fmt.Printf("quickwit: flush failed, requesting retry: %v\n", err)
 		return output.FLB_ERROR
 	}
 	return output.FLB_OK
@@ -165,28 +189,45 @@ func convertMap(values map[any]any) map[string]any {
 }
 
 func sendResults(results map[string]*bytes.Buffer) error {
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig:    &tls.Config{InsecureSkipVerify: false},
-			ForceAttemptHTTP2:  true,
-			MaxIdleConns:       100,
-			IdleConnTimeout:    90 * time.Second,
-			DisableCompression: !Compress,
-		},
-		Timeout: 30 * time.Second,
-	}
-	defer client.CloseIdleConnections()
+	var errs []error
 	for index, body := range results {
 		url := fmt.Sprintf("%s/api/v1/%s/ingest", BaseURL, index)
-		if req, err := http.NewRequest("POST", url, body); err == nil {
-			if resp, err := client.Do(req); err == nil {
-				io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				body.Reset()
-			}
+		if err := sendRequest(url, body); err != nil {
+			errs = append(errs, fmt.Errorf("index %q: %w", index, err))
 		}
 	}
+	return errors.Join(errs...)
+}
+
+// sendRequest POSTs one NDJSON body to the Quickwit ingest endpoint. Any
+// transport failure or non-2xx answer is an error so that fluent-bit can
+// retry the batch instead of dropping it.
+func sendRequest(url string, body *bytes.Buffer) error {
+	req, err := http.NewRequest(http.MethodPost, url, body)
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("send request: %w", err)
+	}
+	defer resp.Body.Close()
+	io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("quickwit answered %s", resp.Status)
+	}
 	return nil
+}
+
+// releaseResults returns flush buffers to the pool. The chunk itself stays
+// owned by fluent-bit: on failure it re-flushes the original records, so
+// discarding the serialized copies is safe.
+func releaseResults(results map[string]*bytes.Buffer) {
+	for _, buffer := range results {
+		buffer.Reset()
+		BufferPool.Put(buffer)
+	}
 }
 
 func main() {}
