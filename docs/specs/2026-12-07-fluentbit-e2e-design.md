@@ -126,8 +126,12 @@ and scenario registration, following the Registry/Database precedent.
   `ThreadingHTTPServer`, Deployment `drycc-quickwit-indexer` running the
   preloaded `python-dev:latest` with `IfNotPresent`, ClusterIP Service
   `drycc-quickwit-indexer:7280`, and an `emptyDir` at `/data`. The server:
-  - `POST /api/v1/<index>/ingest` → append `{"path": ..., "body": ...}` as one
-    JSON line to `/data/requests.jsonl`, answer `200` with `{}`.
+  - Reads numeric `FAIL_FIRST` (default `0`) and answers that many initial
+    POSTs with HTTP `500` without recording them. `install_sink
+    [fail-first-count]` renders the setting and waits for the rollout.
+  - Each subsequent successful `POST /api/v1/<index>/ingest` → append
+    `{"path": ..., "body": ...}` as one JSON line to `/data/requests.jsonl`
+    and answer `200` with `{}`. Only successful responses are recorded.
   - `GET /__healthz` → `200` for the readiness probe.
   - Tolerates the chart init container's bare TCP connect (no HTTP request).
 - **Log producers** (separate namespaces, applied per scenario): a Deployment
@@ -135,7 +139,7 @@ and scenario registration, following the Registry/Database precedent.
   fixed JSON line (`{"msg":"fluentbit-e2e-probe","seq":<n>}`) once per second.
   Uniqueness comes from the pod name, not a run marker, so no manifest
   templating is needed. Core uses `e2e-logs`; routing adds `e2e-logs-two`;
-  prefix uses `e2e-logs-prefix`.
+  prefix uses `e2e-logs-prefix`; retry uses `e2e-logs-retry`.
 
 ### 8.2 Harness layout
 
@@ -195,7 +199,7 @@ _tests/
    - Assert each index contains its own pod name and not the other's, proving
      the template is evaluated per record rather than baked by Helm.
 
-**Extended profile (main/tag/cron)** — appends `prefix → restart`
+**Extended profile (main/tag/cron)** — appends `prefix → restart → retry`
 
 4. `prefix` (self-contained via `ensure_base_install`)
    - `helm upgrade` with `--set quickwit.logIndexPrefix=app-` and wait for the
@@ -211,6 +215,16 @@ _tests/
      wait for the replacement and a new UID.
    - Assert the sink later receives a record with a higher `seq` for the same
      probe, proving the hostPath tail DB and shipping resume after replacement.
+6. `retry` (self-contained via `ensure_base_install`)
+   - Reinstall the sink with `install_sink 2`, wait for its rollout, and apply
+     one producer in `e2e-logs-retry`.
+   - Bounded-wait with `sink_has_probe_seq` until a successful ingest body
+     contains the exact producer pod and integer sequence `1`. Later sequences
+     alone do not satisfy the recovery assertion.
+   - Assert the normal namespace/pod/probe/timestamp ship contract and read
+     `.status.containerStatuses[?(@.name=="drycc-fluentbit")].restartCount`
+     from the collector pod; it must be zero. Delete the producer after the
+     assertions pass.
 
 ### 8.4 Assertion rules
 
@@ -221,14 +235,17 @@ _tests/
   start even with `Read_from_Head false`.
 - Request bodies are parsed as NDJSON with host `python3` stdlib; paths and pod
   names use exact membership, never substring matching on the whole file.
-- The sink records raw requests; assertions filter by path and pod name, so a
-  reused cluster's accumulated history is harmless.
+- The sink records only successful raw requests; assertions filter by path and
+  exact pod name, and the retry scenario also requires an exact integer
+  sequence. A reused cluster's accumulated history is harmless.
 
 ### 8.5 Diagnostics and cleanup
 
 - On failure: dump nodes, resources in `drycc-fluentbit` and the producer
-  namespaces, events, the fluent-bit DaemonSet logs (last 100 lines), the sink
-  logs, and a bounded tail of `/data/requests.jsonl`.
+  namespaces, events, current and previous fluent-bit container logs (last 100
+  lines each), the sink logs, and a bounded tail of `/data/requests.jsonl`.
+  Previous-container log collection is best-effort when no prior instance
+  exists.
 - `E2E_KEEP=1` preserves the cluster; `E2E_REUSE=1` reuses the fixed dev
   cluster.
 - Cleanup stops nothing external (no port-forwards), deletes only this run's
@@ -246,7 +263,9 @@ _tests/
   executables to test: missing-tool failure, cluster naming (reuse vs unique),
   helm v3/v4 accepted and v2 rejected, cleanup ownership (never
   `kind delete clusters`; preserve an inherited `KUBECONFIG`), `--list` for
-  both profiles, unknown `--only` exits 2, and static checks on `sink.yaml` /
+  both profiles, unknown `--only` exits 2, sink fail-first response and
+  successful-only recording behavior, exact pod/sequence matching, retry
+  wiring, previous-container diagnostics, and static checks on `sink.yaml` /
   `log-producer.yaml` / `values.yaml`.
 
 ### 8.7 CI and local entry points
@@ -294,8 +313,8 @@ These are my calls, open to correction:
 - **`Read_from_Head false` (chart default) with new probes** — a new probe pod
   creates a new log file that is tailed from its start; no tail DB reset is
   needed, including on `E2E_REUSE`.
-- **Core = install/ship/routing; extended = prefix/restart** — keeps the PR
-  path focused and puts config-change and recovery behavior on main/tag/cron.
+- **Core = install/ship/routing; extended = prefix/restart/retry** — keeps the
+  PR path focused and puts config-change and recovery behavior on main/tag/cron.
 - **Publication gated on E2E**, matching Registry/Quickwit.
 - **The E2E workflow's dependency on `test-linux` is optional** — Woodpecker
   drops a workflow when a required dependency was filtered out, and

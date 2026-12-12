@@ -225,7 +225,7 @@ test_list_extended() {
   local out
   out=$(PROFILE=extended PATH="$FAKE_BIN:/usr/bin:/bin" E2E_KEEP=1 \
     bash "$HARNESS" --list 2> /dev/null)
-  if [ "$out" = $'install\nship\nrouting\nprefix\nrestart' ]; then
+  if [ "$out" = $'install\nship\nrouting\nprefix\nrestart\nretry' ]; then
     pass "list_extended"
   else
     fail_test "list_extended (got '$out')"
@@ -257,6 +257,8 @@ test_sink_manifest() {
   grep -Fq 'path: /__healthz' "$file" || ok=0
   grep -Fq '__PYTHON_DEV_IMAGE__' "$file" || ok=0
   grep -Fq 'requests.jsonl' "$file" || ok=0
+  grep -Fq 'name: FAIL_FIRST' "$file" || ok=0
+  grep -Fq 'value: "__FAIL_FIRST__"' "$file" || ok=0
   if grep -Fq 'kind: Secret' "$file"; then
     ok=0
   fi
@@ -264,6 +266,73 @@ test_sink_manifest() {
     pass "sink_manifest"
   else
     fail_test "sink_manifest"
+  fi
+}
+
+test_sink_fault_injection() {
+  local out rc
+  out=$(python3 - "$SCRIPT_DIR/sink.yaml" "$TMP" 2>&1 <<'PY'
+import http.client
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import threading
+
+manifest_path, tmp = sys.argv[1:3]
+lines = Path(manifest_path).read_text(encoding="utf-8").splitlines(keepends=True)
+start = next(i for i, line in enumerate(lines) if line.strip() == "sink.py: |") + 1
+block = []
+for line in lines[start:]:
+    if line.startswith("    "):
+        block.append(line[4:])
+    elif not line.strip():
+        block.append("\n")
+    else:
+        break
+script = Path(tmp) / "sink-under-test.py"
+script.write_text("".join(block), encoding="utf-8")
+os.environ["FAIL_FIRST"] = "2"
+spec = importlib.util.spec_from_file_location("fluentbit_e2e_sink", script)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.DATA = str(Path(tmp) / "fault-injection-requests.jsonl")
+server = module.ThreadingHTTPServer(("127.0.0.1", 0), module.Handler)
+thread = threading.Thread(target=server.serve_forever, daemon=True)
+thread.start()
+try:
+    statuses = []
+    for payload in (b"first\n", b"second\n", b"third\n"):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            connection.request("POST", "/api/v1/logs-e2e-logs-retry/ingest", body=payload)
+            response = connection.getresponse()
+            statuses.append(response.status)
+            response.read()
+        finally:
+            connection.close()
+    if statuses != [500, 500, 200]:
+        raise SystemExit("unexpected POST statuses: %r" % (statuses,))
+    request_path = Path(module.DATA)
+    records = [json.loads(line) for line in request_path.read_text(encoding="utf-8").splitlines()]
+    if len(records) != 1:
+        raise SystemExit("sink did not record exactly one successful POST")
+    if records[0].get("path") != "/api/v1/logs-e2e-logs-retry/ingest":
+        raise SystemExit("sink recorded the successful POST under the wrong path")
+    if records[0].get("body") != "third\n":
+        raise SystemExit("sink did not preserve successful-request recording")
+finally:
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+PY
+  )
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    pass "sink_fault_injection"
+  else
+    fail_test "sink_fault_injection (rc=$rc out='$out')"
   fi
 }
 
@@ -634,6 +703,60 @@ PY
   fi
 }
 
+test_sink_probe_seq_exact() {
+  local file="$TMP/probe-seq-exact.jsonl" out rc ok=1
+  python3 - "$file" <<'PY'
+import json
+import sys
+
+records = [
+    ("/api/v1/logs-e2e-logs-retry/ingest", "probe-retry", 10),
+    ("/api/v1/logs-e2e-logs-retry/ingest", "other-pod", 1),
+    ("/api/v1/other/ingest", "probe-retry", 1),
+]
+with open(sys.argv[1], "w", encoding="utf-8") as stream:
+    for path, pod, seq in records:
+        body = json.dumps({
+            "kubernetes": {"namespace_name": "e2e-logs-retry", "pod_name": pod},
+            "msg": "fluentbit-e2e-probe",
+            "seq": seq,
+        }) + "\n"
+        stream.write(json.dumps({"path": path, "body": body}) + "\n")
+PY
+  out=$(run_sink_assertion "$file" \
+    "sink_has_probe_seq logs-e2e-logs-retry probe-retry 1" 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    ok=0
+  fi
+  python3 - "$file" <<'PY'
+import json
+import sys
+
+body = json.dumps({
+    "kubernetes": {"namespace_name": "e2e-logs-retry", "pod_name": "probe-retry"},
+    "msg": "fluentbit-e2e-probe",
+    "seq": 1,
+}) + "\n"
+with open(sys.argv[1], "a", encoding="utf-8") as stream:
+    stream.write(json.dumps({
+        "path": "/api/v1/logs-e2e-logs-retry/ingest",
+        "body": body,
+    }) + "\n")
+PY
+  out=$(run_sink_assertion "$file" \
+    "sink_has_probe_seq logs-e2e-logs-retry probe-retry 1" 2>&1)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    ok=0
+  fi
+  if [ "$ok" = "1" ]; then
+    pass "sink_probe_seq_exact"
+  else
+    fail_test "sink_probe_seq_exact (rc=$rc out='$out')"
+  fi
+}
+
 test_prefix_static_wiring() {
   local ok=1
   grep -Fq 'quickwit.logIndexPrefix=app-' "$HARNESS" || ok=0
@@ -655,6 +778,52 @@ test_restart_static_wiring() {
     pass "restart_static_wiring"
   else
     fail_test "restart_static_wiring"
+  fi
+}
+
+test_retry_static_wiring() {
+  local body ok=1 producer_count
+  body=$(sed -n '/^scenario_retry() {/,/^}/p' "$HARNESS")
+  [ -n "$body" ] || ok=0
+  grep -Fq 'ensure_base_install' <<< "$body" || ok=0
+  grep -Fq 'install_sink 2' <<< "$body" || ok=0
+  producer_count=$(grep -c 'apply_log_producer ' <<< "$body")
+  [ "$producer_count" -eq 1 ] || ok=0
+  # Literal source patterns, not shell expansions.
+  # shellcheck disable=SC2016
+  grep -Fq 'sink_has_probe_seq "$index" "$pod" 1' <<< "$body" || ok=0
+  # shellcheck disable=SC2016
+  grep -Fq 'assert_ship_contract "$index" e2e-logs-retry "$pod"' <<< "$body" || ok=0
+  grep -Fq '.status.containerStatuses[?(@.name=="drycc-fluentbit")].restartCount' <<< "$body" || ok=0
+  grep -Fq 'delete_log_producer e2e-logs-retry' <<< "$body" || ok=0
+  if [ "$ok" = "1" ]; then
+    pass "retry_static_wiring"
+  else
+    fail_test "retry_static_wiring"
+  fi
+}
+
+test_diagnostics_include_previous_logs() {
+  local log="$TMP/diagnostics.log" dir="$TMP/diagnostics-test" ok=1
+  mkdir -p "$dir"
+  : > "$log"
+  : > "$dir/kubeconfig"
+  # shellcheck disable=SC2030,SC2031
+  (
+    export PATH="$FAKE_BIN:/usr/bin:/bin" FAKE_LOG="$log"
+    export E2E_TMP="$dir" E2E_TMP_OWNED=0 E2E_NO_DIAGNOSTICS=0
+    export CLUSTER=test-cluster KUBECONFIG="$dir/kubeconfig"
+    export FLUENTBIT_NAMESPACE=drycc-fluentbit
+    # shellcheck source=/dev/null
+    source "$LIB"
+    dump_diagnostics > /dev/null 2>&1
+  )
+  grep -Fq 'kubectl -n drycc-fluentbit logs -l app=drycc-fluentbit --all-containers --tail=100' "$log" || ok=0
+  grep -Fq 'kubectl -n drycc-fluentbit logs -l app=drycc-fluentbit --previous --tail=100' "$log" || ok=0
+  if [ "$ok" = "1" ]; then
+    pass "diagnostics_include_previous_logs"
+  else
+    fail_test "diagnostics_include_previous_logs ($(tr '\n' '|' < "$log"))"
   fi
 }
 
@@ -713,6 +882,7 @@ test_sink_uses_dev_registry() {
     install_sink
   )
   grep -Fq 'registry.example.test/drycc/python-dev:latest' "$stdin_log" || ok=0
+  grep -Fq 'value: "0"' "$stdin_log" || ok=0
   if grep -Fq 'registry.drycc.cc' "$stdin_log"; then
     ok=0
   fi
@@ -721,6 +891,31 @@ test_sink_uses_dev_registry() {
     pass "sink_uses_dev_registry"
   else
     fail_test "sink_uses_dev_registry (stdin=$(tr '\n' '|' < "$stdin_log"))"
+  fi
+}
+
+test_sink_fail_first_substitution() {
+  local log="$TMP/sink-retry.log" stdin_log="$TMP/sink-retry-stdin.yaml" dir="$TMP/sink-retry" ok=1
+  mkdir -p "$dir"
+  : > "$log"
+  : > "$stdin_log"
+  # shellcheck disable=SC2030,SC2031
+  (
+    export PATH="$FAKE_BIN:/usr/bin:/bin"
+    export FAKE_LOG="$log" FAKE_STDIN_LOG="$stdin_log"
+    export E2E_TMP="$dir" E2E_TMP_OWNED=0 E2E_NO_DIAGNOSTICS=1
+    export DEV_REGISTRY=registry.example.test CODENAME=test-codename
+    export FLUENTBIT_NAMESPACE=drycc-fluentbit
+    # shellcheck source=/dev/null
+    source "$LIB"
+    install_sink 2
+  )
+  grep -Fq 'value: "2"' "$stdin_log" || ok=0
+  grep -Fq 'rollout status deployment/drycc-quickwit-indexer' "$log" || ok=0
+  if [ "$ok" = "1" ]; then
+    pass "sink_fail_first_substitution"
+  else
+    fail_test "sink_fail_first_substitution"
   fi
 }
 
@@ -801,6 +996,7 @@ main() {
   test_list_extended
   test_unknown_only_exit_2
   test_sink_manifest
+  test_sink_fault_injection
   test_values_manifest
   test_install_chart_command
   test_install_chart_requires_version
@@ -818,10 +1014,14 @@ main() {
   test_upgrade_chart_live_tag
   test_max_probe_seq
   test_max_probe_seq_many_bodies
+  test_sink_probe_seq_exact
   test_prefix_static_wiring
   test_restart_static_wiring
+  test_retry_static_wiring
+  test_diagnostics_include_previous_logs
   test_require_e2e_env
   test_sink_uses_dev_registry
+  test_sink_fail_first_substitution
   test_log_producer_uses_dev_registry
   test_build_uses_dev_registry
   test_ci_passes_injected_env

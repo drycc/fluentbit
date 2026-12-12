@@ -32,7 +32,7 @@ E2E_ONLY=${E2E_ONLY:-}
 export REPO_ROOT PROFILE E2E_REUSE E2E_KEEP E2E_ONLY
 
 CORE_SCENARIOS=(install ship routing)
-EXTENDED_SCENARIOS=(prefix restart)
+EXTENDED_SCENARIOS=(prefix restart retry)
 
 usage() {
   cat << EOF
@@ -273,6 +273,23 @@ scenario_restart() {
     || fail "probe seq did not advance after the pod replacement"
   assert_ship_contract "$index" e2e-logs "$pod"
   delete_log_producer e2e-logs
+}
+
+scenario_retry() {
+  ensure_base_install
+  install_sink 2
+  apply_log_producer e2e-logs-retry
+  local pod index=logs-e2e-logs-retry collector_pod restart_count
+  pod=$(producer_pod e2e-logs-retry)
+  wait_for 180 sink_has_probe_seq "$index" "$pod" 1 \
+    || fail "probe sequence 1 was not delivered after the injected sink failures"
+  assert_ship_contract "$index" e2e-logs-retry "$pod"
+  collector_pod=$(fluentbit_pod)
+  restart_count=$(kubectl -n "$FLUENTBIT_NAMESPACE" get pod "$collector_pod" \
+    -o jsonpath='{.status.containerStatuses[?(@.name=="drycc-fluentbit")].restartCount}')
+  [ "$restart_count" = "0" ] \
+    || fail "fluentbit container restarted during transient sink recovery"
+  delete_log_producer e2e-logs-retry
 }
 
 trap 'dump_diagnostics; exit 1' ERR
