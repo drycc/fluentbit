@@ -15,23 +15,28 @@ for command_name in helm python3; do
 done
 
 rendered=$(mktemp)
-trap 'rm -f "$rendered"' EXIT
+diagnostic_rendered=$(mktemp)
+trap 'rm -f "$rendered" "$diagnostic_rendered"' EXIT
 
 helm dependency build "$CHART_DIR" > /dev/null
 helm template e2e "$CHART_DIR" --namespace drycc-fluentbit \
   --set imageRegistry=registry.example.test > "$rendered"
+helm template e2e "$CHART_DIR" --namespace drycc-fluentbit \
+  --set imageRegistry=registry.example.test \
+  --set diagnosticMode.enabled=true > "$diagnostic_rendered"
 
-python3 - "$rendered" <<'PY'
+python3 - "$rendered" "$diagnostic_rendered" <<'PY'
 from pathlib import Path
 import re
 import sys
 
 text = Path(sys.argv[1]).read_text()
+diagnostic_text = Path(sys.argv[2]).read_text()
 failures = []
 
 
-def check(name, pattern):
-    if not re.search(pattern, text, re.MULTILINE):
+def check(name, pattern, rendered_text=text):
+    if not re.search(pattern, rendered_text, re.MULTILINE):
         failures.append(name)
 
 
@@ -43,6 +48,28 @@ check(
 )
 check("plugin_path", r"^\s*Path\s+/opt/drycc/fluent-bit/lib/out_quickwit[.]so\s*$")
 check("init_image", r"image:\s+registry[.]example[.]test/drycc/python-dev:latest")
+check(
+    "normal_shell_startup",
+    r"^[ \t]*args:[ \t]*\n"
+    r"[ \t]*- /bin/sh[ \t]*\n"
+    r"[ \t]*- -c[ \t]*\n"
+    r"[ \t]*- \|[ \t]*$",
+)
+check("normal_nofile_soft_to_hard", r'^[ \t]*ulimit -n "\$\(ulimit -Hn\)"[ \t]*$')
+check(
+    "normal_exec_fluentbit",
+    r"^[ \t]*exec fluent-bit --config=/opt/drycc/fluent-bit/etc/fluent-bit/fluent-bit.conf[ \t]*$",
+)
+check(
+    "diagnostic_override",
+    r"^[ \t]*command:[ \t]*\n"
+    r"[ \t]*- sleep[ \t]*\n"
+    r"[ \t]*args:[ \t]*\n"
+    r"[ \t]*- infinity[ \t]*$",
+    diagnostic_text,
+)
+if "ulimit -n" in diagnostic_text or "exec fluent-bit" in diagnostic_text:
+    failures.append("diagnostic_no_collector_startup")
 
 documents = re.split(r"(?m)^---\s*$", text)
 service_accounts = [
