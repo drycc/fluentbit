@@ -378,7 +378,7 @@ test_base_install_sink_explicit_zero() {
   mkdir -p "$dir"
   : > "$log"
   # Function doubles are invoked indirectly by ensure_base_install.
-  # shellcheck disable=SC2030,SC2031,SC2329
+  # shellcheck disable=SC2030,SC2031,SC2317,SC2329
   (
     export E2E_TMP="$dir" E2E_TMP_OWNED=0 E2E_NO_DIAGNOSTICS=1
     export FLUENTBIT_NAMESPACE=drycc-fluentbit
