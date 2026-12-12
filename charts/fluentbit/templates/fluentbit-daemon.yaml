@@ -39,14 +39,9 @@ spec:
         command: {{- include "common.tplvalues.render" (dict "value" .Values.diagnosticMode.command "context" $) | nindent 10 }}
         args: {{- include "common.tplvalues.render" (dict "value" .Values.diagnosticMode.args "context" $) | nindent 10 }}
         {{- else }}
-        # Tailing many log files and initializing outputs can exceed a low soft nofile limit.
-        # Raise only the soft limit; the container's existing hard limit remains the ceiling.
         args:
-        - /bin/sh
-        - -c
-        - |
-          ulimit -n "$(ulimit -Hn)"
-          exec fluent-bit --config=/opt/drycc/fluent-bit/etc/fluent-bit/fluent-bit.conf
+        - fluent-bit
+        - --config=/opt/drycc/fluent-bit/etc/fluent-bit/fluent-bit.conf
         {{- end }}
         {{- with index .Values "resources" }}
         resources:
