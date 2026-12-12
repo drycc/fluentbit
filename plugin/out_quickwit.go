@@ -45,6 +45,9 @@ var (
 // client alive lets idle connections be reused across flushes.
 func newHTTPClient(compress bool) *http.Client {
 	return &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			TLSClientConfig:    &tls.Config{InsecureSkipVerify: false},
 			ForceAttemptHTTP2:  true,

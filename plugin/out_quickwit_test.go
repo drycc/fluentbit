@@ -103,6 +103,26 @@ func TestFLBPluginFlushCtxPermanentHTTPErrorIsTerminal(t *testing.T) {
 	}
 }
 
+func TestFLBPluginFlushCtxRedirectLoopIsTerminal(t *testing.T) {
+	requestCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		if r.URL.Path != "/api/v1/logs-drycc/ingest" {
+			t.Errorf("request path = %q, want /api/v1/logs-drycc/ingest", r.URL.Path)
+		}
+		w.Header().Set("Location", r.URL.RequestURI())
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer srv.Close()
+
+	if got := flushTestRecordTo(t, srv.URL); got != output.FLB_ERROR {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_ERROR (%d)", got, output.FLB_ERROR)
+	}
+	if requestCount != 1 {
+		t.Errorf("request count = %d, want 1; redirect responses must not be followed", requestCount)
+	}
+}
+
 func TestFLBPluginFlushCtxRejectedDocumentsAreTerminal(t *testing.T) {
 	responseBody := `{"num_docs_for_processing":1,"num_ingested_docs":0,"num_rejected_docs":1}`
 	if got := flushTestRecord(t, http.StatusOK, responseBody); got != output.FLB_ERROR {
