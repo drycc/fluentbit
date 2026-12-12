@@ -372,6 +372,40 @@ test_install_chart_command() {
   fi
 }
 
+test_base_install_sink_explicit_zero() {
+  local dir="$TMP/base-install-sink-zero" actual
+  local log="$dir/sink-args.log"
+  mkdir -p "$dir"
+  : > "$log"
+  # Function doubles are invoked indirectly by ensure_base_install.
+  # shellcheck disable=SC2030,SC2031,SC2329
+  (
+    export E2E_TMP="$dir" E2E_TMP_OWNED=0 E2E_NO_DIAGNOSTICS=1
+    export FLUENTBIT_NAMESPACE=drycc-fluentbit
+    # shellcheck source=/dev/null
+    source "$LIB"
+    helm() {
+      [ "$HELM_RELEASE_INSTALLED" = "1" ]
+    }
+    build_and_load() { :; }
+    install_chart() { :; }
+    wait_fluentbit_ready() { :; }
+    install_sink() {
+      printf '%s:%s\n' "$#" "${1:-unset}" >> "$log"
+    }
+    HELM_RELEASE_INSTALLED=1
+    ensure_base_install > /dev/null
+    HELM_RELEASE_INSTALLED=0
+    ensure_base_install > /dev/null
+  )
+  actual=$(cat "$log")
+  if [ "$actual" = $'1:0\n1:0' ]; then
+    pass "base_install_sink_explicit_zero"
+  else
+    fail_test "base_install_sink_explicit_zero (got '$(tr '\n' '|' < "$log")')"
+  fi
+}
+
 test_install_chart_requires_version() {
   local out rc
   out=$(env -u VERSION PATH="$FAKE_BIN:/usr/bin:/bin" FAKE_LOG=/dev/null \
@@ -999,6 +1033,7 @@ main() {
   test_sink_fault_injection
   test_values_manifest
   test_install_chart_command
+  test_base_install_sink_explicit_zero
   test_install_chart_requires_version
   test_build_and_load_command
   test_preloaded_images_failure

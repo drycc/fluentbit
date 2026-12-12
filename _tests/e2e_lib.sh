@@ -557,11 +557,11 @@ fluentbit_exec() {
 ensure_base_install() {
   if helm -n "$FLUENTBIT_NAMESPACE" status fluentbit > /dev/null 2>&1; then
     log "reuse installed fluentbit release in $FLUENTBIT_NAMESPACE"
-    install_sink
+    install_sink 0
     wait_fluentbit_ready
   else
     build_and_load
-    install_sink
+    install_sink 0
     install_chart
     wait_fluentbit_ready
   fi
