@@ -127,7 +127,11 @@ func FLBPluginFlushCtx(ctx, data unsafe.Pointer, length C.int, _ *C.char) int {
 	err := sendResults(results)
 	releaseResults(results)
 	if err != nil {
-		fmt.Printf("quickwit: flush failed, requesting retry: %v\n", err)
+		if isRetryable(err) {
+			fmt.Printf("quickwit: flush failed, requesting retry: %v\n", err)
+			return output.FLB_RETRY
+		}
+		fmt.Printf("quickwit: flush failed permanently: %v\n", err)
 		return output.FLB_ERROR
 	}
 	return output.FLB_OK
@@ -188,34 +192,86 @@ func convertMap(values map[any]any) map[string]any {
 	return m
 }
 
+const maxQuickwitResponseBodyBytes = 64 * 1024
+
+type ingestError struct {
+	err       error
+	retryable bool
+}
+
+func (e *ingestError) Error() string {
+	return e.err.Error()
+}
+
+func (e *ingestError) Unwrap() error {
+	return e.err
+}
+
+func isRetryable(err error) bool {
+	var ingestErr *ingestError
+	return errors.As(err, &ingestErr) && ingestErr.retryable
+}
+
 func sendResults(results map[string]*bytes.Buffer) error {
 	var errs []error
+	retryable := true
 	for index, body := range results {
 		url := fmt.Sprintf("%s/api/v1/%s/ingest", BaseURL, index)
 		if err := sendRequest(url, body); err != nil {
 			errs = append(errs, fmt.Errorf("index %q: %w", index, err))
+			if !isRetryable(err) {
+				retryable = false
+			}
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) == 0 {
+		return nil
+	}
+	return &ingestError{err: errors.Join(errs...), retryable: retryable}
 }
 
-// sendRequest POSTs one NDJSON body to the Quickwit ingest endpoint. Any
-// transport failure or non-2xx answer is an error so that fluent-bit can
-// retry the batch instead of dropping it.
+// sendRequest POSTs one NDJSON body to the Quickwit ingest endpoint and
+// classifies whether fluent-bit can safely retry the batch.
 func sendRequest(url string, body *bytes.Buffer) error {
 	req, err := http.NewRequest(http.MethodPost, url, body)
 	if err != nil {
-		return fmt.Errorf("build request: %w", err)
+		return &ingestError{err: fmt.Errorf("build request: %w", err), retryable: false}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("send request: %w", err)
+		return &ingestError{err: fmt.Errorf("send request: %w", err), retryable: true}
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, resp.Body)
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuickwitResponseBodyBytes))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return fmt.Errorf("quickwit answered %s", resp.Status)
+		retryable := resp.StatusCode == http.StatusRequestTimeout ||
+			resp.StatusCode == http.StatusTooManyRequests ||
+			(resp.StatusCode >= 500 && resp.StatusCode <= 599)
+		return &ingestError{err: fmt.Errorf("quickwit answered %s", resp.Status), retryable: retryable}
+	}
+	if readErr != nil {
+		return &ingestError{err: fmt.Errorf("read quickwit response: %w", readErr), retryable: true}
+	}
+
+	var ingestResponse struct {
+		NumDocsForProcessing uint64 `json:"num_docs_for_processing"`
+		NumIngestedDocs      uint64 `json:"num_ingested_docs"`
+		NumRejectedDocs      uint64 `json:"num_rejected_docs"`
+	}
+	if err := json.Unmarshal(responseBody, &ingestResponse); err != nil {
+		return &ingestError{err: fmt.Errorf("decode quickwit response: %w", err), retryable: false}
+	}
+	if ingestResponse.NumRejectedDocs > 0 {
+		return &ingestError{
+			err: fmt.Errorf(
+				"quickwit ingest rejected documents: submitted=%d ingested=%d rejected=%d",
+				ingestResponse.NumDocsForProcessing,
+				ingestResponse.NumIngestedDocs,
+				ingestResponse.NumRejectedDocs,
+			),
+			retryable: false,
+		}
 	}
 	return nil
 }

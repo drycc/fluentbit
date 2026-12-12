@@ -2,18 +2,227 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
+	"unsafe"
 
 	"github.com/fluent/fluent-bit-go/output"
 )
 
 var fixedTime = time.Date(2026, 12, 7, 10, 30, 5, 0, time.UTC)
+
+// testMessagePackRecord is the 29-byte Fluent Bit record fixture from the
+// fluent-bit-go decoder tests. It contains one timestamp and two log fields.
+const testMessagePackRecordLength = 29
+
+var testMessagePackRecord = [testMessagePackRecordLength]byte{
+	0x92,
+	0xd7, 0x00, 0x5e, 0xa9, 0x17, 0xe0, 0x00, 0x00, 0x00, 0x00,
+	0x82,
+	0xa7, 0x63, 0x6f, 0x6d, 0x70, 0x61, 0x63, 0x74,
+	0xc3,
+	0xa6, 0x73, 0x63, 0x68, 0x65, 0x6d, 0x61,
+	0x01,
+}
+
+func flushTestRecordTo(t *testing.T, baseURL string) int {
+	t.Helper()
+	previousBaseURL := BaseURL
+	previousIndexNameTemplate := IndexNameTemplate
+	previousJSONDateKey := JSONDateKey
+	previousJSONDateFormat := JSONDateFormat
+	t.Cleanup(func() {
+		BaseURL = previousBaseURL
+		IndexNameTemplate = previousIndexNameTemplate
+		JSONDateKey = previousJSONDateKey
+		JSONDateFormat = previousJSONDateFormat
+	})
+
+	BaseURL = baseURL
+	BufferPool.New = func() any { return &bytes.Buffer{} }
+	IndexNameTemplate = template.Must(template.New("index").Parse("logs-drycc"))
+	JSONDateKey = "timestamp"
+	JSONDateFormat = "rfc3399"
+
+	return FLBPluginFlushCtx(
+		nil,
+		unsafe.Pointer(&testMessagePackRecord[0]),
+		testMessagePackRecordLength,
+		nil,
+	)
+}
+
+func flushTestRecord(t *testing.T, status int, responseBody string) int {
+	t.Helper()
+	requestCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount++
+		if r.URL.Path != "/api/v1/logs-drycc/ingest" {
+			t.Errorf("request path = %q, want /api/v1/logs-drycc/ingest", r.URL.Path)
+		}
+		w.WriteHeader(status)
+		if _, err := io.WriteString(w, responseBody); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	}))
+	defer srv.Close()
+
+	got := flushTestRecordTo(t, srv.URL)
+	if requestCount != 1 {
+		t.Errorf("request count = %d, want 1", requestCount)
+	}
+	return got
+}
+
+func TestFLBPluginFlushCtxTransientFailureRequestsRetry(t *testing.T) {
+	if got := flushTestRecord(t, http.StatusInternalServerError, `{}`); got != output.FLB_RETRY {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_RETRY (%d)", got, output.FLB_RETRY)
+	}
+}
+
+func TestFLBPluginFlushCtxTransportFailureRequestsRetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	baseURL := srv.URL
+	srv.Close()
+
+	if got := flushTestRecordTo(t, baseURL); got != output.FLB_RETRY {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_RETRY (%d)", got, output.FLB_RETRY)
+	}
+}
+
+func TestFLBPluginFlushCtxPermanentHTTPErrorIsTerminal(t *testing.T) {
+	if got := flushTestRecord(t, http.StatusBadRequest, `{}`); got != output.FLB_ERROR {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_ERROR (%d)", got, output.FLB_ERROR)
+	}
+}
+
+func TestFLBPluginFlushCtxRejectedDocumentsAreTerminal(t *testing.T) {
+	responseBody := `{"num_docs_for_processing":1,"num_ingested_docs":0,"num_rejected_docs":1}`
+	if got := flushTestRecord(t, http.StatusOK, responseBody); got != output.FLB_ERROR {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_ERROR (%d)", got, output.FLB_ERROR)
+	}
+}
+
+func TestFLBPluginFlushCtxAcceptedResponseSucceeds(t *testing.T) {
+	if got := flushTestRecord(t, http.StatusOK, `{}`); got != output.FLB_OK {
+		t.Errorf("FLBPluginFlushCtx() = %d, want FLB_OK (%d)", got, output.FLB_OK)
+	}
+}
+
+func requireClassifiedIngestError(t *testing.T, err error) *ingestError {
+	t.Helper()
+	if err == nil {
+		t.Fatal("expected an ingest error, got nil")
+	}
+	var classified *ingestError
+	if !errors.As(err, &classified) {
+		t.Fatalf("error %T is not a classified ingest error: %v", err, err)
+	}
+	return classified
+}
+
+func TestSendResultsPermanentFailureDominatesRetry(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/logs-retryable/ingest":
+			http.Error(w, "transient", http.StatusInternalServerError)
+		case "/api/v1/logs-permanent/ingest":
+			http.Error(w, "permanent", http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected request path %q", r.URL.Path)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	BaseURL = srv.URL
+
+	results := map[string]*bytes.Buffer{
+		"logs-retryable": bytes.NewBufferString(`{"i":1}` + "\n"),
+		"logs-permanent": bytes.NewBufferString(`{"i":2}` + "\n"),
+	}
+	err := sendResults(results)
+	classified := requireClassifiedIngestError(t, err)
+	if classified.retryable {
+		t.Error("mixed transient and permanent failures must be non-retryable")
+	}
+	for _, want := range []string{
+		`index "logs-retryable"`,
+		"500 Internal Server Error",
+		`index "logs-permanent"`,
+		"400 Bad Request",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("joined error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func sendRequestWithResponse(t *testing.T, status int, responseBody string) error {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		if _, err := io.WriteString(w, responseBody); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
+	}))
+	defer srv.Close()
+	return sendRequest(srv.URL, bytes.NewBufferString("{}\n"))
+}
+
+func TestSendRequestHTTPStatusRetryClassification(t *testing.T) {
+	tests := []struct {
+		name      string
+		status    int
+		retryable bool
+	}{
+		{name: "request timeout", status: http.StatusRequestTimeout, retryable: true},
+		{name: "too many requests", status: http.StatusTooManyRequests, retryable: true},
+		{name: "server error", status: http.StatusInternalServerError, retryable: true},
+		{name: "service unavailable", status: http.StatusServiceUnavailable, retryable: true},
+		{name: "bad request", status: http.StatusBadRequest, retryable: false},
+		{name: "redirect", status: http.StatusFound, retryable: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := sendRequestWithResponse(t, test.status, `{}`)
+			classified := requireClassifiedIngestError(t, err)
+			if classified.retryable != test.retryable {
+				t.Errorf("retryable = %t, want %t for HTTP %d", classified.retryable, test.retryable, test.status)
+			}
+		})
+	}
+}
+
+func TestSendRequestResponseContract(t *testing.T) {
+	t.Run("rejected documents include counts and are terminal", func(t *testing.T) {
+		responseBody := `{"num_docs_for_processing":12,"num_ingested_docs":9,"num_rejected_docs":3}`
+		err := sendRequestWithResponse(t, http.StatusOK, responseBody)
+		classified := requireClassifiedIngestError(t, err)
+		if classified.retryable {
+			t.Error("rejected documents must be non-retryable")
+		}
+		for _, want := range []string{"submitted=12", "ingested=9", "rejected=3"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not contain %q", err, want)
+			}
+		}
+	})
+
+	t.Run("malformed success response is terminal", func(t *testing.T) {
+		err := sendRequestWithResponse(t, http.StatusOK, `{not-json`)
+		classified := requireClassifiedIngestError(t, err)
+		if classified.retryable {
+			t.Error("malformed 2xx JSON must be non-retryable")
+		}
+	})
+}
 
 // TestSendResultsSucceedsAndForwardsBody pins the happy-path wire contract:
 // one POST per index to /api/v1/<index>/ingest carrying the NDJSON body
@@ -29,6 +238,9 @@ func TestSendResultsSucceedsAndForwardsBody(t *testing.T) {
 		}
 		gotBody = string(body)
 		w.WriteHeader(http.StatusOK)
+		if _, err := io.WriteString(w, `{}`); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
 	}))
 	defer srv.Close()
 	BaseURL = srv.URL
@@ -98,6 +310,9 @@ func TestSendResultsFailsWhenAnyIndexFails(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusOK)
+		if _, err := io.WriteString(w, `{}`); err != nil {
+			t.Errorf("writing response: %v", err)
+		}
 	}))
 	defer srv.Close()
 	BaseURL = srv.URL
