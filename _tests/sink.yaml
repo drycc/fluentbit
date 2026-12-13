@@ -2,9 +2,10 @@
 #
 # The chart's output Base_URL is namespace-local
 # http://drycc-quickwit-indexer:7280, so this fixture is applied into the
-# chart release namespace and takes that Service name. It records every
-# POST /api/v1/<index>/ingest request body to /data/requests.jsonl; assertions
-# read that file instead of fluent-bit logs.
+# chart release namespace and takes that Service name. It can reject a bounded
+# number of initial POSTs globally or on one exact path. Successful request
+# bodies go to /data/requests.jsonl; scoped attempts, with bounded bodies, go to
+# /data/attempts.jsonl for transient-recovery assertions.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -19,7 +20,12 @@ data:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     DATA = "/data/requests.jsonl"
+    ATTEMPTS = "/data/attempts.jsonl"
+    ATTEMPT_BODY_BYTES = 64 * 1024
+    FAIL_FIRST = int(os.environ.get("FAIL_FIRST", "0"))
+    FAIL_FIRST_PATH = os.environ.get("FAIL_FIRST_PATH", "")
     LOCK = threading.Lock()
+    POST_COUNT = 0
 
 
     class Handler(BaseHTTPRequestHandler):
@@ -42,13 +48,31 @@ data:
                 self._send(404)
 
         def do_POST(self):
+            global POST_COUNT
+
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length) if length else b""
-            record = {"path": self.path, "body": raw.decode("utf-8", "replace")}
+            scoped = bool(FAIL_FIRST_PATH) and self.path == FAIL_FIRST_PATH
             with LOCK:
-                with open(DATA, "a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(record, sort_keys=True) + "\n")
-            self._send(200, b"{}")
+                if not FAIL_FIRST_PATH or scoped:
+                    POST_COUNT += 1
+                    should_fail = POST_COUNT <= FAIL_FIRST
+                else:
+                    should_fail = False
+                status = 500 if should_fail else 200
+                if not should_fail:
+                    record = {"path": self.path, "body": raw.decode("utf-8", "replace")}
+                    with open(DATA, "a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(record, sort_keys=True) + "\n")
+                if scoped:
+                    attempt = {
+                        "path": self.path,
+                        "status": status,
+                        "body": raw[:ATTEMPT_BODY_BYTES].decode("utf-8", "replace"),
+                    }
+                    with open(ATTEMPTS, "a", encoding="utf-8") as stream:
+                        stream.write(json.dumps(attempt, sort_keys=True) + "\n")
+            self._send(status, b"{}")
 
 
     if __name__ == "__main__":
@@ -77,6 +101,11 @@ spec:
       - name: sink
         image: __PYTHON_DEV_IMAGE__
         imagePullPolicy: IfNotPresent
+        env:
+        - name: FAIL_FIRST
+          value: "__FAIL_FIRST__"
+        - name: FAIL_FIRST_PATH
+          value: "__FAIL_FIRST_PATH__"
         args:
         - python3
         - /srv/sink.py
