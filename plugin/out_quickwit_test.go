@@ -175,8 +175,10 @@ func TestSendResultsPermanentFailureDominatesRetry(t *testing.T) {
 	for _, want := range []string{
 		`index "logs-retryable"`,
 		"500 Internal Server Error",
+		`response: "transient"`,
 		`index "logs-permanent"`,
 		"400 Bad Request",
+		`response: "permanent"`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("joined error %q does not contain %q", err, want)
@@ -220,6 +222,29 @@ func TestSendRequestHTTPStatusRetryClassification(t *testing.T) {
 	}
 }
 
+func TestSendRequestHTTPErrorIncludesBoundedResponseMessage(t *testing.T) {
+	t.Run("HTTP 400 trims and escapes the response message", func(t *testing.T) {
+		err := sendRequestWithResponse(t, http.StatusBadRequest, " \tbad \"request\"\n\t ")
+		want := `quickwit answered 400 Bad Request, response: "bad \"request\""`
+		if err == nil || err.Error() != want {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	})
+
+	t.Run("response message is capped at 4096 bytes", func(t *testing.T) {
+		responseBody := "  " + strings.Repeat("x", 5000) + "\n"
+		err := sendRequestWithResponse(t, http.StatusBadRequest, responseBody)
+		requireClassifiedIngestError(t, err)
+		want := `response: "` + strings.Repeat("x", 4096) + `"`
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error does not contain the 4096-byte response message")
+		}
+		if strings.Contains(err.Error(), strings.Repeat("x", 4097)) {
+			t.Errorf("error includes more than 4096 response-body bytes")
+		}
+	})
+}
+
 func TestSendRequestResponseContract(t *testing.T) {
 	t.Run("rejected documents include counts and are terminal", func(t *testing.T) {
 		responseBody := `{"num_docs_for_processing":12,"num_ingested_docs":9,"num_rejected_docs":3}`
@@ -240,6 +265,18 @@ func TestSendRequestResponseContract(t *testing.T) {
 		classified := requireClassifiedIngestError(t, err)
 		if classified.retryable {
 			t.Error("malformed 2xx JSON must be non-retryable")
+		}
+	})
+
+	t.Run("valid JSON prefix beyond the response limit is terminal", func(t *testing.T) {
+		responseBody := `{}` + strings.Repeat(" ", maxQuickwitResponseBodyBytes-1)
+		err := sendRequestWithResponse(t, http.StatusOK, responseBody)
+		classified := requireClassifiedIngestError(t, err)
+		if classified.retryable {
+			t.Error("oversized 2xx responses must be non-retryable")
+		}
+		if !strings.Contains(err.Error(), "quickwit response exceeds 65536 bytes") {
+			t.Errorf("error %q does not identify the oversized response", err)
 		}
 	})
 }

@@ -127,9 +127,14 @@ and scenario registration, following the Registry/Database precedent.
   preloaded `python-dev:latest` with `IfNotPresent`, ClusterIP Service
   `drycc-quickwit-indexer:7280`, and an `emptyDir` at `/data`. The server:
   - Reads numeric `FAIL_FIRST` (default `0`) and answers that many initial
-    POSTs with HTTP `500` without recording them. `install_sink
-    [fail-first-count]` renders the setting and waits for the rollout.
-  - Each subsequent successful `POST /api/v1/<index>/ingest` → append
+    POSTs with HTTP `500`. Optional exact `FAIL_FIRST_PATH` scopes the failure
+    count to one path; an empty path retains global fail-first behavior.
+    `install_sink [fail-first-count] [exact-path]` renders both settings and
+    waits for the rollout.
+  - Each scoped attempt appends `{"path": ..., "status": ..., "body": ...}` to
+    `/data/attempts.jsonl`; the synthetic body is capped at 64 KiB. Unrelated
+    paths neither consume failures nor appear in this attempt log.
+  - Each successful `POST /api/v1/<index>/ingest` → append
     `{"path": ..., "body": ...}` as one JSON line to `/data/requests.jsonl`
     and answer `200` with `{}`. Only successful responses are recorded.
   - `GET /__healthz` → `200` for the readiness probe.
@@ -216,13 +221,19 @@ _tests/
    - Assert the sink later receives a record with a higher `seq` for the same
      probe, proving the hostPath tail DB and shipping resume after replacement.
 6. `retry` (self-contained via `ensure_base_install`)
-   - Reinstall the sink with `install_sink 2`, wait for its rollout, and apply
-     one producer in `e2e-logs-retry`.
-   - Bounded-wait with `sink_has_probe_seq` until a successful ingest body
-     contains the exact producer pod and integer sequence `1`. Later sequences
-     alone do not satisfy the recovery assertion.
-   - Assert the normal namespace/pod/probe/timestamp ship contract and read
-     `.status.containerStatuses[?(@.name=="drycc-fluentbit")].restartCount`
+   - Define `logs-e2e-logs-retry`, reinstall the sink with `install_sink 2
+     /api/v1/logs-e2e-logs-retry/ingest`, wait for its rollout, and apply one
+     producer in `e2e-logs-retry`. Unrelated indexes cannot consume the two
+     scoped failures.
+   - Bounded-wait with `sink_probe_seq_recovered` until ordered scoped attempts
+     prove that the exact producer pod, index, and integer sequence `1`
+     received HTTP `500` and then a later HTTP `200`. The helper rejects
+     `200`→`500`, wrong-pod/index evidence, a missing failure, and a missing
+     recovery. Producer sequences start at `0`; sequence `1` is an early
+     numbered probe, not the first producer record.
+   - Retain `sink_has_probe_seq` for the exact sequence in the successful
+     request log. Assert the normal namespace/pod/probe/timestamp ship contract
+     and read `.status.containerStatuses[?(@.name=="drycc-fluentbit")].restartCount`
      from the collector pod; it must be zero. Delete the producer after the
      assertions pass.
 
@@ -235,9 +246,11 @@ _tests/
   start even with `Read_from_Head false`.
 - Request bodies are parsed as NDJSON with host `python3` stdlib; paths and pod
   names use exact membership, never substring matching on the whole file.
-- The sink records only successful raw requests; assertions filter by path and
-  exact pod name, and the retry scenario also requires an exact integer
-  sequence. A reused cluster's accumulated history is harmless.
+- The sink records only successful raw requests in `/data/requests.jsonl`;
+  assertions filter by path and exact pod name. Retry recovery instead reads
+  the scoped `/data/attempts.jsonl` in order and requires an exact integer
+  sequence to observe `500` before `200`. A reused cluster's accumulated
+  history is harmless because a new sink rollout starts with an empty `emptyDir`.
 
 ### 8.5 Diagnostics and cleanup
 
@@ -263,9 +276,10 @@ _tests/
   executables to test: missing-tool failure, cluster naming (reuse vs unique),
   helm v3/v4 accepted and v2 rejected, cleanup ownership (never
   `kind delete clusters`; preserve an inherited `KUBECONFIG`), `--list` for
-  both profiles, unknown `--only` exits 2, sink fail-first response and
-  successful-only recording behavior, exact pod/sequence matching, retry
-  wiring, previous-container diagnostics, and static checks on `sink.yaml` /
+  both profiles, unknown `--only` exits 2, globally and path-scoped fail-first
+  responses, unrelated-path isolation, bounded attempt and successful-only
+  recording, exact pod/index/sequence and attempt-order matching, retry wiring,
+  previous-container diagnostics, and static checks on `sink.yaml` /
   `log-producer.yaml` / `values.yaml`.
 
 ### 8.7 CI and local entry points

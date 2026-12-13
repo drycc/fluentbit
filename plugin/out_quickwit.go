@@ -195,7 +195,10 @@ func convertMap(values map[any]any) map[string]any {
 	return m
 }
 
-const maxQuickwitResponseBodyBytes = 64 * 1024
+const (
+	maxQuickwitResponseBodyBytes    = 64 * 1024
+	maxQuickwitResponseMessageBytes = 4096
+)
 
 type ingestError struct {
 	err       error
@@ -246,15 +249,28 @@ func sendRequest(url string, body *bytes.Buffer) error {
 		return &ingestError{err: fmt.Errorf("send request: %w", err), retryable: true}
 	}
 	defer resp.Body.Close()
-	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuickwitResponseBodyBytes))
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxQuickwitResponseBodyBytes+1))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		retryable := resp.StatusCode == http.StatusRequestTimeout ||
 			resp.StatusCode == http.StatusTooManyRequests ||
 			(resp.StatusCode >= 500 && resp.StatusCode <= 599)
-		return &ingestError{err: fmt.Errorf("quickwit answered %s", resp.Status), retryable: retryable}
+		responseMessage := strings.TrimSpace(string(responseBody))
+		if len(responseMessage) > maxQuickwitResponseMessageBytes {
+			responseMessage = responseMessage[:maxQuickwitResponseMessageBytes]
+		}
+		return &ingestError{
+			err:       fmt.Errorf("quickwit answered %s, response: %q", resp.Status, responseMessage),
+			retryable: retryable,
+		}
 	}
 	if readErr != nil {
 		return &ingestError{err: fmt.Errorf("read quickwit response: %w", readErr), retryable: true}
+	}
+	if len(responseBody) > maxQuickwitResponseBodyBytes {
+		return &ingestError{
+			err:       fmt.Errorf("quickwit response exceeds %d bytes", maxQuickwitResponseBodyBytes),
+			retryable: false,
+		}
 	}
 
 	var ingestResponse struct {

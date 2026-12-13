@@ -19,12 +19,16 @@ inside a pod — never from fluent-bit's own log text.
 - Fixed release namespace `drycc-fluentbit` holds the chart and the sink.
 - **Ingest sink** (`_tests/sink.yaml`): a `python-dev:latest` HTTP server named
   `drycc-quickwit-indexer` on port `7280`. Its numeric `FAIL_FIRST` setting
-  (default `0`) rejects that many initial POSTs with HTTP `500`; subsequent
-  successful requests answer `200` with `{}` and only those request bodies are
-  recorded in `/data/requests.jsonl`. `install_sink [fail-first-count]` renders
-  the setting and waits for the resulting rollout. The sink serves
-  `/__healthz` for its readiness probe. The chart's `Base_URL` is
-  namespace-local, so the fixture must live in the release namespace.
+  (default `0`) rejects that many initial POSTs with HTTP `500`. An optional
+  exact `FAIL_FIRST_PATH` scopes both the rejection count and attempt evidence
+  to that path; without it, fail-first behavior remains global. `install_sink
+  [fail-first-count] [exact-path]` renders both settings and waits for the
+  rollout. Scoped attempts append `path`, `status`, and the synthetic request
+  body (capped at 64 KiB) to `/data/attempts.jsonl`. Successful requests answer
+  `200` with `{}`, and only successful request bodies are recorded in
+  `/data/requests.jsonl`. The sink serves `/__healthz` for its readiness probe.
+  The chart's `Base_URL` is namespace-local, so the fixture must live in the
+  release namespace.
 - **Log probes** (`_tests/log-producer.yaml`): a Deployment in a separate
   namespace that writes
   `{"msg":"fluentbit-e2e-probe","seq":<n>}` once per second. Fluent-bit tails
@@ -61,12 +65,16 @@ Extended profile (`PROFILE=extended`, main/tag/cron) — appends
   delete the pod, wait for a new UID, then wait for a higher `seq` for the same
   probe. This proves the hostPath tail DB and shipping resume after pod
   replacement.
-- `retry`: reinstall the sink with `FAIL_FIRST=2`, create one probe in
-  `e2e-logs-retry`, and use a bounded wait to require exact sequence `1` for
-  that pod in the successful sink records. Assert the normal ship contract and
-  that the `drycc-fluentbit` container's restart count remains zero. Requiring
-  sequence `1`, rather than only a later sequence, proves that the first probe
-  record survives the transient ingest failures.
+- `retry`: define `logs-e2e-logs-retry`, then reinstall the sink with
+  `install_sink 2 /api/v1/logs-e2e-logs-retry/ingest` so unrelated indexes
+  cannot consume the failures. After creating one probe, a bounded wait uses
+  `sink_probe_seq_recovered` to require ordered attempt evidence for exact
+  sequence `1`, pod, and index: HTTP `500` followed by a later HTTP `200`.
+  The helper rejects `200`→`500`, wrong-pod/index matches, and missing failure
+  or recovery. The scenario also retains the successful `sink_has_probe_seq`
+  assertion, normal ship contract, and zero collector restart count. Producer
+  sequences start at `0`; requiring sequence `1`, rather than only a later
+  sequence, proves that early probe traffic survives transient ingest failures.
 
 ### Build, preload, and chart install
 

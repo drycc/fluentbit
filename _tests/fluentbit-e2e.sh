@@ -277,11 +277,14 @@ scenario_restart() {
 
 scenario_retry() {
   ensure_base_install
-  install_sink 2
+  local index=logs-e2e-logs-retry
+  install_sink 2 "/api/v1/$index/ingest"
   apply_log_producer e2e-logs-retry
-  local pod index=logs-e2e-logs-retry collector_pod restart_count
+  local pod collector_pod restart_count
   pod=$(producer_pod e2e-logs-retry)
-  wait_for 180 sink_has_probe_seq "$index" "$pod" 1 \
+  wait_for 180 sink_probe_seq_recovered "$index" "$pod" 1 \
+    || fail "probe sequence 1 did not receive HTTP 500 and then recover with HTTP 200"
+  sink_has_probe_seq "$index" "$pod" 1 \
     || fail "probe sequence 1 was not delivered after the injected sink failures"
   assert_ship_contract "$index" e2e-logs-retry "$pod"
   collector_pod=$(fluentbit_pod)

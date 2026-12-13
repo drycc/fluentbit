@@ -242,6 +242,13 @@ sink_requests() {
     -- cat /data/requests.jsonl 2> /dev/null || true
 }
 
+# sink_attempts prints scoped HTTP attempt evidence. A missing file means no
+# scoped request has arrived yet and is an empty result, never a failure.
+sink_attempts() {
+  kubectl -n "$FLUENTBIT_NAMESPACE" exec deployment/drycc-quickwit-indexer \
+    -- cat /data/attempts.jsonl 2> /dev/null || true
+}
+
 # sink_has_record <index> <pod>: true when the sink recorded a POST for
 # /api/v1/<index>/ingest whose NDJSON body contains a record whose
 # kubernetes.pod_name is exactly <pod>. Matching the metadata, not an arbitrary
@@ -490,6 +497,64 @@ sys.exit(0 if found else 1)
 ' "$index" "$pod" "$wanted_seq"
 }
 
+# sink_probe_seq_recovered <index> <pod> <seq>: true only when scoped attempt
+# evidence shows the exact pod/index/integer sequence receiving HTTP 500 and
+# then a later HTTP 200. A 200 followed by 500 is not transient recovery.
+sink_probe_seq_recovered() {
+  local index=$1 pod=$2 wanted_seq=$3 attempts
+  [[ "$wanted_seq" =~ ^[0-9]+$ ]] || return 1
+  attempts=$(sink_attempts) || return 1
+  [ -n "$attempts" ] || return 1
+  printf '%s\n' "$attempts" | python3 -c '
+import json
+import re
+import sys
+
+index, pod, wanted_seq = sys.argv[1], sys.argv[2], int(sys.argv[3])
+want = "/api/v1/" + index + "/ingest"
+failure_seen = False
+success_seen = False
+out_of_order = False
+# Consume all input before exiting to avoid SIGPIPE under set -o pipefail.
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        record = json.loads(line)
+    except ValueError:
+        continue
+    if record.get("path") != want:
+        continue
+    status = record.get("status")
+    for entry in (record.get("body") or "").splitlines():
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            payload = json.loads(entry)
+        except ValueError:
+            continue
+        k8s = payload.get("kubernetes") or {}
+        if k8s.get("pod_name") != pod:
+            continue
+        seq = payload.get("seq")
+        if type(seq) is int:
+            values = [seq]
+        else:
+            values = [int(value) for value in re.findall(r"seq\\?\"?:?\s*(\d+)", entry)]
+        if wanted_seq not in values:
+            continue
+        if status == 500:
+            if success_seen:
+                out_of_order = True
+            failure_seen = True
+        elif status == 200:
+            success_seen = True
+sys.exit(0 if failure_seen and success_seen and not out_of_order else 1)
+' "$index" "$pod" "$wanted_seq"
+}
+
 sink_seq_above() {
   local current
   current=$(max_probe_seq "$1" "$2") || return 1
@@ -505,15 +570,17 @@ ensure_namespace() {
   fi
 }
 
-# install_sink [fail-first-count]: apply the recording sink, optionally
-# rejecting that many initial POSTs, and wait for its resulting rollout.
+# install_sink [fail-first-count] [exact-path]: apply the recording sink,
+# optionally rejecting that many initial POSTs globally or on one exact path,
+# and wait for its resulting rollout.
 install_sink() {
-  local fail_first=${1:-0}
+  local fail_first=${1:-0} fail_first_path=${2:-}
   [[ "$fail_first" =~ ^[0-9]+$ ]] || fail "sink fail-first count must be a non-negative integer"
   require_e2e_env
   ensure_namespace "$FLUENTBIT_NAMESPACE"
   sed -e "s|__PYTHON_DEV_IMAGE__|${PYTHON_DEV_IMAGE}|g" \
     -e "s|__FAIL_FIRST__|${fail_first}|g" \
+    -e "s|__FAIL_FIRST_PATH__|${fail_first_path}|g" \
     "$E2E_LIB_DIR/sink.yaml" \
     | kubectl apply -n "$FLUENTBIT_NAMESPACE" -f - > /dev/null
   kubectl -n "$FLUENTBIT_NAMESPACE" rollout status \
