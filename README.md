@@ -1,5 +1,5 @@
 ## Description
-[![Build Status](https://woodpecker.drycc.cc/api/badges/drycc/fluentbit/status.svg)](https://woodpecker.drycc.cc/drycc/fluentbit)
+[![Build Status](https://woodpecker.drycc.dev/api/badges/drycc/fluentbit/status.svg)](https://woodpecker.drycc.dev/drycc/fluentbit)
 
 Drycc (pronounced DAY-iss) is an open source PaaS that makes it easy to deploy and manage
 applications on your own servers. Drycc builds on [Kubernetes](http://kubernetes.io/) to provide
@@ -16,10 +16,10 @@ Once you have installed the Helm client, you can deploy a Fluentbit Chart into a
 
 ### Chart repos
 
-* Stable Charts: oci://registry.drycc.cc/drycc/charts/fluentbit
-* Testing Charts: oci://registry.drycc.cc/drycc/charts-testing/fluentbit
+* Stable Charts: oci://registry.drycc.dev/drycc/charts/fluentbit
+* Testing Charts: oci://registry.drycc.dev/drycc/charts-testing/fluentbit
 
 ### Chart values
 ```sh
-helm show values oci://registry.drycc.cc/drycc/charts-testing/fluentbit
+helm show values oci://registry.drycc.dev/drycc/charts-testing/fluentbit
 ```

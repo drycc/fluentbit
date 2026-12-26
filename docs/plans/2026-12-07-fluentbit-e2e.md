@@ -12,9 +12,9 @@
 
 ## Global Constraints
 
-- Build from the current commit with `make podman-build DRYCC_REGISTRY=registry.drycc.cc VERSION=$VERSION CODENAME=${CODENAME:-trixie}`; the image is `registry.drycc.cc/drycc/fluentbit:$VERSION`.
-- `DRYCC_REGISTRY=registry.drycc.cc` must be passed explicitly; it also matches the chart's `imageRegistry`/`imageOrg` defaults.
-- Preload the built image and `registry.drycc.cc/drycc/python-dev:latest`; every pod uses `imagePullPolicy: IfNotPresent`.
+- Build from the current commit with `make podman-build DRYCC_REGISTRY=registry.drycc.dev VERSION=$VERSION CODENAME=${CODENAME:-trixie}`; the image is `registry.drycc.dev/drycc/fluentbit:$VERSION`.
+- `DRYCC_REGISTRY=registry.drycc.dev` must be passed explicitly; it also matches the chart's `imageRegistry`/`imageOrg` defaults.
+- Preload the built image and `registry.drycc.dev/drycc/python-dev:latest`; every pod uses `imagePullPolicy: IfNotPresent`.
 - Fixed release namespace `drycc-fluentbit`; the sink Service must be `drycc-quickwit-indexer` on port `7280` in that namespace.
 - Core profile is `install → ship → routing`; extended appends `prefix → restart`.
 - Every pass/fail assertion comes from the sink's recorded HTTP requests, Kubernetes status, or pod file/content checks — never `kubectl logs`.
@@ -44,7 +44,7 @@
 **Interfaces:**
 - Consumes: nothing.
 - Produces:
-  - `FLUENTBIT_NAMESPACE=drycc-fluentbit`, `PYTHON_DEV_IMAGE=registry.drycc.cc/drycc/python-dev:latest`
+  - `FLUENTBIT_NAMESPACE=drycc-fluentbit`, `PYTHON_DEV_IMAGE=registry.drycc.dev/drycc/python-dev:latest`
   - `log MSG`, `warn MSG`, `fail MSG`, `require_cmd CMD...`
   - `wait_for TIMEOUT_SECONDS CMD...`
   - `e2e_cluster_name` → `drycc-fluentbit-e2e-dev` when `E2E_REUSE=1`, else `drycc-fluentbit-e2e-<pid>-<epoch>`
@@ -129,7 +129,7 @@ Add command-shape checks with a fake `helm`:
 - `install_chart` runs `helm dependency build charts/fluentbit` first, then `helm upgrade --install fluentbit charts/fluentbit -n drycc-fluentbit --create-namespace -f _tests/values.yaml --set imageTag=<version> --set imagePullPolicy=IfNotPresent`.
 - `install_chart` fails when `VERSION` is empty.
 
-In `_tests/test_chart.sh` (helm + python3 only): render `charts/fluentbit` and assert the ConfigMap has `Base_URL http://drycc-quickwit-indexer:7280`, `Index_Name logs-{{ .kubernetes.namespace_name | default "drycc-fluentbit" }}`, `Path /opt/drycc/fluent-bit/lib/out_quickwit.so`, the init container image `registry.drycc.cc/drycc/python-dev:latest`, the `drycc-fluentbit` ServiceAccount, and no `ClusterRole`/`ClusterRoleBinding`.
+In `_tests/test_chart.sh` (helm + python3 only): render `charts/fluentbit` and assert the ConfigMap has `Base_URL http://drycc-quickwit-indexer:7280`, `Index_Name logs-{{ .kubernetes.namespace_name | default "drycc-fluentbit" }}`, `Path /opt/drycc/fluent-bit/lib/out_quickwit.so`, the init container image `registry.drycc.dev/drycc/python-dev:latest`, the `drycc-fluentbit` ServiceAccount, and no `ClusterRole`/`ClusterRoleBinding`.
 
 - [ ] **Step 2: Run the tests to verify they fail**
 

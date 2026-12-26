@@ -389,8 +389,8 @@ Delivered in this order, each verified before the next:
 
 Verified on 2026-12-07 with rootless podman 5.8.1 (cgroup v2), kind v0.33.0
 (`kindest/node:v1.37.0`), kubectl v1.36.1, helm v4.2.0, and the built image
-`$DEV_REGISTRY/drycc/fluentbit:e2e-*` (`registry.drycc.cc` for the recorded
-runs; both runs injected `DEV_REGISTRY=registry.drycc.cc` and
+`$DEV_REGISTRY/drycc/fluentbit:e2e-*` (`registry.drycc.dev` for the recorded
+runs; both runs injected `DEV_REGISTRY=registry.drycc.dev` and
 `CODENAME=trixie` explicitly).
 
 - Core profile on a fresh cluster
@@ -401,7 +401,7 @@ runs; both runs injected `DEV_REGISTRY=registry.drycc.cc` and
   `prefix`, `restart` PASS.
 - After making `DEV_REGISTRY`/`CODENAME` required and threading them through
   the Dockerfile, chart `imageRegistry`, and sink/probe manifests, a fresh
-  core run with `DEV_REGISTRY=registry.drycc.cc CODENAME=trixie` passed
+  core run with `DEV_REGISTRY=registry.drycc.dev CODENAME=trixie` passed
   `install`/`ship`/`routing` (image `e2e-da5e4f9-*`), and `prefix` passed on
   the reused cluster.
 

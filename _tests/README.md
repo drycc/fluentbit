@@ -175,7 +175,7 @@ pull request. Publication (`build-linux`, `chart`) depends on `e2e-linux`.
 
 Verified on 2026-12-07 with rootless podman 5.8.1 (cgroup v2), kind v0.33.0
 (`kindest/node:v1.37.0`), kubectl v1.36.1, helm v4.2.0, and the built image
-`$DEV_REGISTRY/drycc/fluentbit:e2e-c45aa46-*` (`registry.drycc.cc` for the
+`$DEV_REGISTRY/drycc/fluentbit:e2e-c45aa46-*` (`registry.drycc.dev` for the
 recorded runs).
 
 - Core (fresh cluster `drycc-fluentbit-e2e-107039-1796632170`):

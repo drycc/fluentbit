@@ -1089,7 +1089,7 @@ test_sink_uses_dev_registry() {
   grep -Fq 'registry.example.test/drycc/python-dev:latest' "$stdin_log" || ok=0
   grep -Fq 'value: "0"' "$stdin_log" || ok=0
   grep -Fq 'value: ""' "$stdin_log" || ok=0
-  if grep -Fq 'registry.drycc.cc' "$stdin_log"; then
+  if grep -Fq 'registry.drycc.dev' "$stdin_log"; then
     ok=0
   fi
   grep -Fq 'apply -n drycc-fluentbit -f -' "$log" || ok=0
@@ -1142,7 +1142,7 @@ test_log_producer_uses_dev_registry() {
     apply_log_producer e2e-logs
   )
   grep -Fq 'registry.example.test/drycc/python-dev:latest' "$stdin_log" || ok=0
-  if grep -Fq 'registry.drycc.cc' "$stdin_log"; then
+  if grep -Fq 'registry.drycc.dev' "$stdin_log"; then
     ok=0
   fi
   grep -Fq 'apply -n e2e-logs -f -' "$log" || ok=0
@@ -1161,7 +1161,7 @@ test_build_uses_dev_registry() {
   grep -Fq 'FROM ${DEV_REGISTRY}/drycc/go-dev' "$dockerfile" || ok=0
   # shellcheck disable=SC2016
   grep -Fq 'FROM ${DEV_REGISTRY}/drycc/base:${CODENAME}' "$dockerfile" || ok=0
-  if grep -Fq 'FROM registry.drycc.cc' "$dockerfile"; then
+  if grep -Fq 'FROM registry.drycc.dev' "$dockerfile"; then
     ok=0
   fi
   # shellcheck disable=SC2016
